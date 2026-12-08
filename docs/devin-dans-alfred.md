@@ -101,8 +101,11 @@ tout le reste part au traducteur node.
 4. accumule les chunks `session/update` et ré-émet en fin de turn un
    événement `assistant` + `result` au format stream-json de claude.
 
-Log : `/tmp/claude-devin-shim.log`. Latence constatée : ~5-10 s par message
-(spawn devin + session + inférence).
+Log : `/tmp/claude-devin-shim.log` (Windows : `%TEMP%`). Latence constatée :
+~5-10 s par message simple (spawn devin + session + inférence), ~30-60 s et
+plus dès que devin appelle des outils MCP (bougies, scans). Le shim abandonne
+à 5 min — au-delà, ALFRED affiche « Claude Code n'a pas pu répondre » et
+retente avec l'historique ré-injecté dans le prompt.
 
 ## Limites
 

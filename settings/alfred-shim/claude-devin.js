@@ -164,8 +164,9 @@ async function main() {
     for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"])
         process.on(sig, () => { killChild(); process.exit(1); });
     process.on("exit", killChild);
-    // timeout global : ne jamais laisser ALFRED tourner en rond
-    const TIMEOUT_MS = 90000;
+    // timeout global : les appels d'outils MCP (bougies, scans…) peuvent
+    // dépasser 90 s facilement — hfq attend et retente derrière.
+    const TIMEOUT_MS = 300000;
     const timeout = setTimeout(() => {
         log(`TIMEOUT ${TIMEOUT_MS / 1000}s — abandon`);
         killChild();
