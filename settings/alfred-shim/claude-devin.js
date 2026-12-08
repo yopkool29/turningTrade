@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Traducteur claude-print-mode → devin ACP, pour ALFRED (TurningTrade).
+// Cross-platform : Linux (~/.local/share) et Windows (%LOCALAPPDATA%).
 //
 // hfq-server spawn `claude -p --output-format stream-json …` et écrit le
 // prompt sur stdin (texte brut "Opérateur : …"). Ici on relaye vers devin
@@ -11,10 +12,14 @@ const os = require("node:os");
 const path = require("node:path");
 
 const HOME = os.homedir();
-const WRAPPER = path.join(HOME, ".local/share/TurningTrade/tt-agent/devin-acp.js");
+const BASE = process.platform === "win32"
+    ? path.join(process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local"), "TurningTrade")
+    : path.join(HOME, ".local", "share", "TurningTrade");
+const WRAPPER = path.join(BASE, "tt-agent", "devin-acp.js");
+const CWD_VIDE = path.join(BASE, "alfred-shim", "cwd-vide");
 const NODE = process.execPath;
-const LOG = "/tmp/claude-devin-shim.log";
-const log = (s) => fs.appendFileSync(LOG, `[${new Date().toISOString()}] ${s}\n`);
+const LOG = path.join(os.tmpdir(), "claude-devin-shim.log");
+const log = (s) => { try { fs.appendFileSync(LOG, `[${new Date().toISOString()}] ${s}\n`); } catch {} };
 
 // ---- parse argv ------------------------------------------------------------
 const argv = process.argv.slice(2);
@@ -149,6 +154,8 @@ async function main() {
     emitInit(tools, servers);
     if (!promptText) { emitResult("", false); process.exit(0); }
 
+    try { fs.mkdirSync(CWD_VIDE, { recursive: true }); } catch {}
+
     const child = spawn(NODE, [WRAPPER], { stdio: ["pipe", "pipe", "pipe"] });
     child.stderr.on("data", () => {});
     child.on("error", (e) => log(`spawn err ${e.message}`));
@@ -213,7 +220,7 @@ async function main() {
     });
     if (init.error) { log(`init err ${JSON.stringify(init.error)}`); killChild(); process.exit(1); }
 
-    const sess = await send("session/new", { cwd: path.join(HOME, ".local/share/TurningTrade/alfred-shim/cwd-vide"), mcpServers: acpMcpServers(conf) });
+    const sess = await send("session/new", { cwd: CWD_VIDE, mcpServers: acpMcpServers(conf) });
     if (sess.error) { log(`session err ${JSON.stringify(sess.error)}`); killChild(); process.exit(1); }
     const sid = sess.result.sessionId;
     log(`session ${sid}, prompt ${full.length}o`);

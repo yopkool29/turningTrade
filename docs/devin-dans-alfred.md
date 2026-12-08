@@ -32,7 +32,7 @@ claude -p --output-format stream-json --include-partial-messages --verbose
   stream-json et exige des outils `mcp__turningtrade__*` non vides + le
   serveur MCP déclaré, sinon « cli-armee : 0 outil(s) et 0 serveur(s) MCP ».
 
-## Installation
+## Installation — Linux
 
 Prérequis : devin CLI installé et loggé (cf. `devin-dans-tt-agent.md` — le
 wrapper `devin-acp.js` de TT Agent doit être en place, le shim s'en sert),
@@ -44,6 +44,29 @@ cp settings/alfred-shim/claude         ~/.local/bin/claude
 cp settings/alfred-shim/claude-devin.js ~/.local/share/TurningTrade/alfred-shim/
 chmod +x ~/.local/bin/claude
 ```
+
+## Installation — Windows
+
+Sous Windows, hfq spawn `claude` via CreateProcess : un script `.cmd`/`.bat`
+ne suffit pas — il faut un vrai PE. `claude.go` est ce lanceur : il répond
+aux sondes (`auth status`, `--version`), épingle `DEVIN_ACP_MODEL` et relaie
+au traducteur node avec stdin/stdout/stderr intacts.
+
+```
+cd settings/alfred-shim
+go build -o claude.exe claude.go
+mkdir "%LOCALAPPDATA%\TurningTrade\alfred-shim\cwd-vide"
+copy claude.exe       "%USERPROFILE%\bin\claude.exe"          :: dossier déjà dans le PATH
+copy claude-devin.js  "%LOCALAPPDATA%\TurningTrade\alfred-shim\"
+```
+
+`claude-devin.js` est cross-platform : il base ses chemins sur
+`%LOCALAPPDATA%\TurningTrade` sous Windows, `~/.local/share/TurningTrade`
+sous Linux. `node` est celui embarqué par TT Agent
+(`payload\tt-agent\node\node.exe`) — rien à installer.
+
+Testé : les sondes répondent, et `echo "…" | claude.exe -p --output-format
+stream-json …` produit une réponse devin complète (~5 s).
 
 Rouvrir le panneau « IA et agents › Connexion » : Claude Code apparaît
 installé et connecté (compte `devin@shim.local`). ALFRED est alors utilisable.
