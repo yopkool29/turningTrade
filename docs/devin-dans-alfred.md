@@ -78,7 +78,9 @@ sous Linux. `node` est celui embarqué par TT Agent
 (`payload\tt-agent\node\node.exe`) — rien à installer.
 
 Testé : les sondes répondent, et `echo "…" | claude.exe -p --output-format
-stream-json …` produit une réponse devin complète (~5 s).
+stream-json …` produit une réponse devin complète (~5 s). Validé end-to-end
+dans le Terminal : hfq détecte « Claude Code » (installé + connecté), ALFRED
+répond via devin (~7 s/message, 142 outils MCP vus avec le token hfq).
 
 Rouvrir le panneau « IA et agents › Connexion » : Claude Code apparaît
 installé et connecté (compte `devin@shim.local`). ALFRED est alors utilisable.
