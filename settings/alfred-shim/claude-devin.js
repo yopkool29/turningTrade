@@ -50,35 +50,82 @@ function emitInit(tools, mcpServers) {
         permissionMode: "manual", apiKeySource: "oauth",
     });
 }
-function emitAssistant(text) {
+let msgSeq = 0;
+function emitAssistantBlocks(content) {
     out({
         type: "assistant", session_id: sessionId, parent_tool_use_id: null,
         message: {
-            id: "msg_" + sessionId, type: "message", role: "assistant",
-            model: "opus", content: [{ type: "text", text }],
+            id: "msg_" + sessionId + "_" + msgSeq++, type: "message", role: "assistant",
+            model: "opus", content,
             stop_reason: "end_turn",
             usage: { input_tokens: 0, output_tokens: 0 },
         },
     });
 }
+function emitAssistant(text) {
+    emitAssistantBlocks([{ type: "text", text }]);
+}
 function emitStreamEvent(event) {
     out({ type: "stream_event", event, session_id: sessionId, parent_tool_use_id: null });
 }
-let streamOpened = false;
-function streamStart() {
-    if (streamOpened) return;
-    streamOpened = true;
+// Un message par turn ; chaque bloc de contenu (texte ou tool_use) prend
+// l'index suivant — un texte qui reprend après un outil ouvre un nouveau bloc.
+let msgStarted = false;
+let textOpen = false;
+let blockIdx = -1;
+function msgStart() {
+    if (msgStarted) return;
+    msgStarted = true;
     emitStreamEvent({ type: "message_start", message: { id: "msg_" + sessionId, type: "message", role: "assistant", model: "opus", content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } });
-    emitStreamEvent({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+}
+function textEnd() {
+    if (!textOpen) return;
+    textOpen = false;
+    emitStreamEvent({ type: "content_block_stop", index: blockIdx });
 }
 function streamDelta(text) {
     if (!text) return;
-    streamStart();
-    emitStreamEvent({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+    msgStart();
+    if (!textOpen) {
+        textOpen = true;
+        emitStreamEvent({ type: "content_block_start", index: ++blockIdx, content_block: { type: "text", text: "" } });
+    }
+    emitStreamEvent({ type: "content_block_delta", index: blockIdx, delta: { type: "text_delta", text } });
+}
+// Outil : bloc tool_use complet (input en un delta) + event assistant pour
+// l'affichage live ; le result arrive en event user a la fin de l'appel.
+function toolUse(id, name, input) {
+    msgStart();
+    textEnd();
+    const idx = ++blockIdx;
+    emitStreamEvent({ type: "content_block_start", index: idx, content_block: { type: "tool_use", id, name, input: {} } });
+    emitStreamEvent({ type: "content_block_delta", index: idx, delta: { type: "input_json_delta", partial_json: JSON.stringify(input ?? {}) } });
+    emitStreamEvent({ type: "content_block_stop", index: idx });
+    emitAssistantBlocks([{ type: "tool_use", id, name, input: input ?? {} }]);
+}
+function toolResult(id, output, isErr) {
+    let c = output;
+    if (typeof c !== "string") { try { c = JSON.stringify(c); } catch { c = String(c); } }
+    if (c && c.length > 4000) c = c.slice(0, 4000) + "…";
+    out({
+        type: "user", session_id: sessionId, parent_tool_use_id: null,
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: c || "", is_error: !!isErr }] },
+    });
+}
+const toolIds = new Map();
+function toolId(raw) {
+    if (!toolIds.has(raw)) toolIds.set(raw, "toolu_" + String(toolIds.size + 1).padStart(3, "0"));
+    return toolIds.get(raw);
+}
+// Seuls les outils MCP turningtrade sont exposes ici — le titre ACP devient
+// un nom de la forme mcp__turningtrade__*.
+function mcpName(title) {
+    const t = String(title || "outil").trim().replace(/\s+/g, "_");
+    return /^mcp__/.test(t) ? t : "mcp__turningtrade__" + t;
 }
 function streamStop() {
-    if (!streamOpened) return;
-    emitStreamEvent({ type: "content_block_stop", index: 0 });
+    if (!msgStarted) return;
+    textEnd();
     emitStreamEvent({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 0 } });
     emitStreamEvent({ type: "message_stop" });
 }
@@ -192,6 +239,17 @@ async function main() {
                 if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") {
                     textAcc += u.content.text;
                     streamDelta(u.content.text);
+                    continue;
+                }
+                if (u?.sessionUpdate === "tool_call") {
+                    log(`outil: ${u.title} (${u.status})`);
+                    toolUse(toolId(u.toolCallId), mcpName(u.title), u.rawInput);
+                    continue;
+                }
+                if (u?.sessionUpdate === "tool_call_update" && (u.status === "completed" || u.status === "failed")) {
+                    log(`outil fin: ${u.status}`);
+                    toolResult(toolId(u.toolCallId), u.rawOutput ?? u.title, u.status === "failed");
+                    continue;
                 }
                 continue;
             }
