@@ -51,37 +51,52 @@ function emitInit(tools, mcpServers) {
     });
 }
 let msgSeq = 0;
-function emitAssistantBlocks(content) {
+function emitAssistantBlocks(content, reason) {
     out({
         type: "assistant", session_id: sessionId, parent_tool_use_id: null,
         message: {
-            id: "msg_" + sessionId + "_" + msgSeq++, type: "message", role: "assistant",
+            id: "msg_" + sessionId + "_" + msgSeq, type: "message", role: "assistant",
             model: "opus", content,
-            stop_reason: "end_turn",
+            stop_reason: reason,
             usage: { input_tokens: 0, output_tokens: 0 },
         },
     });
 }
-function emitAssistant(text) {
-    emitAssistantBlocks([{ type: "text", text }]);
-}
 function emitStreamEvent(event) {
     out({ type: "stream_event", event, session_id: sessionId, parent_tool_use_id: null });
 }
-// Un message par turn ; chaque bloc de contenu (texte ou tool_use) prend
-// l'index suivant — un texte qui reprend après un outil ouvre un nouveau bloc.
-let msgStarted = false;
+// Format claude : chaque message assistant est une suite de content_blocks ;
+// stop_reason "tool_use" quand il s'arrete sur un appel d'outil (event
+// assistant dedie + user/tool_result derriere), "end_turn" pour le final.
+let msgOpen = false;
 let textOpen = false;
 let blockIdx = -1;
+let curBlocks = [];
 function msgStart() {
-    if (msgStarted) return;
-    msgStarted = true;
-    emitStreamEvent({ type: "message_start", message: { id: "msg_" + sessionId, type: "message", role: "assistant", model: "opus", content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+    if (msgOpen) return;
+    msgOpen = true;
+    blockIdx = -1;
+    emitStreamEvent({ type: "message_start", message: { id: "msg_" + sessionId + "_" + msgSeq, type: "message", role: "assistant", model: "opus", content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } });
 }
 function textEnd() {
     if (!textOpen) return;
     textOpen = false;
     emitStreamEvent({ type: "content_block_stop", index: blockIdx });
+}
+function msgStop(reason) {
+    if (!msgOpen) return;
+    msgOpen = false;
+    textEnd();
+    emitStreamEvent({ type: "message_delta", delta: { stop_reason: reason }, usage: { output_tokens: 0 } });
+    emitStreamEvent({ type: "message_stop" });
+    if (curBlocks.length) emitAssistantBlocks(curBlocks, reason);
+    curBlocks = [];
+    msgSeq++;
+}
+function pushText(text) {
+    const last = curBlocks[curBlocks.length - 1];
+    if (last?.type === "text") last.text += text;
+    else curBlocks.push({ type: "text", text });
 }
 function streamDelta(text) {
     if (!text) return;
@@ -90,10 +105,11 @@ function streamDelta(text) {
         textOpen = true;
         emitStreamEvent({ type: "content_block_start", index: ++blockIdx, content_block: { type: "text", text: "" } });
     }
+    pushText(text);
     emitStreamEvent({ type: "content_block_delta", index: blockIdx, delta: { type: "text_delta", text } });
 }
-// Outil : bloc tool_use complet (input en un delta) + event assistant pour
-// l'affichage live ; le result arrive en event user a la fin de l'appel.
+// Appel d'outil : bloc tool_use dans le message courant, qui se clot
+// ensuite (stop_reason "tool_use") comme dans le vrai flux claude.
 function toolUse(id, name, input) {
     msgStart();
     textEnd();
@@ -101,7 +117,8 @@ function toolUse(id, name, input) {
     emitStreamEvent({ type: "content_block_start", index: idx, content_block: { type: "tool_use", id, name, input: {} } });
     emitStreamEvent({ type: "content_block_delta", index: idx, delta: { type: "input_json_delta", partial_json: JSON.stringify(input ?? {}) } });
     emitStreamEvent({ type: "content_block_stop", index: idx });
-    emitAssistantBlocks([{ type: "tool_use", id, name, input: input ?? {} }]);
+    curBlocks.push({ type: "tool_use", id, name, input: input ?? {} });
+    msgStop("tool_use");
 }
 function toolResult(id, output, isErr) {
     let c = output;
@@ -117,17 +134,21 @@ function toolId(raw) {
     if (!toolIds.has(raw)) toolIds.set(raw, "toolu_" + String(toolIds.size + 1).padStart(3, "0"));
     return toolIds.get(raw);
 }
-// Seuls les outils MCP turningtrade sont exposes ici — le titre ACP devient
-// un nom de la forme mcp__turningtrade__*.
-function mcpName(title) {
-    const t = String(title || "outil").trim().replace(/\s+/g, "_");
-    return /^mcp__/.test(t) ? t : "mcp__turningtrade__" + t;
+// N'emet un tool_result que pour un tool_use deja relaye (les outils
+// internes devin sont filtres a l'appel — pas de result orphelin).
+function resultSiRelaye(raw, output, isErr) {
+    if (!toolIds.has(raw)) return;
+    toolResult(toolIds.get(raw), output, isErr);
+}
+// Titre ACP "Calling <outil> from <serveur>" pour les appels MCP ; les
+// autres titres sont des outils internes devin (search/read/exec) qu'on
+// ne relaie pas — hfq n'autorise que mcp__turningtrade__*.
+function nomOutilMcp(title) {
+    const m = /^Calling (\S+) from (\S+)\s*$/.exec(String(title || ""));
+    return m ? `mcp__${m[2]}__${m[1]}` : null;
 }
 function streamStop() {
-    if (!msgStarted) return;
-    textEnd();
-    emitStreamEvent({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 0 } });
-    emitStreamEvent({ type: "message_stop" });
+    msgStop("end_turn");
 }
 function emitResult(text, isErr) {
     out({
@@ -242,13 +263,14 @@ async function main() {
                     continue;
                 }
                 if (u?.sessionUpdate === "tool_call") {
-                    log(`outil: ${u.title} (${u.status})`);
-                    toolUse(toolId(u.toolCallId), mcpName(u.title), u.rawInput);
+                    const nom = nomOutilMcp(u.title);
+                    if (!nom) { log(`outil interne: ${u.title}`); continue; }
+                    log(`outil: ${nom}`);
+                    toolUse(toolId(u.toolCallId), nom, u.rawInput);
                     continue;
                 }
                 if (u?.sessionUpdate === "tool_call_update" && (u.status === "completed" || u.status === "failed")) {
-                    log(`outil fin: ${u.status}`);
-                    toolResult(toolId(u.toolCallId), u.rawOutput ?? u.title, u.status === "failed");
+                    resultSiRelaye(u.toolCallId, u.rawOutput ?? u.title, u.status === "failed");
                     continue;
                 }
                 continue;
@@ -292,7 +314,6 @@ async function main() {
     killChild();
 
     streamStop();
-    emitAssistant(textAcc);
     emitResult(textAcc, done.error != null);
     process.exit(0);
 }
