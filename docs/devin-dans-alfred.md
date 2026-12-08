@@ -53,10 +53,22 @@ aux sondes (`auth status`, `--version`), épingle `DEVIN_ACP_MODEL` et relaie
 au traducteur node avec stdin/stdout/stderr intacts.
 
 ```
-cd settings/alfred-shim
+cd settings\alfred-shim
+powershell -ExecutionPolicy Bypass -File install-windows.ps1
+```
+
+Le script vérifie les prérequis (wrapper + credentials devin), compile
+`claude.exe` via Go (ou prend le binaire posé à côté avec `-SkipBuild`),
+copie dans `%USERPROFILE%\bin` + `%LOCALAPPDATA%\TurningTrade\alfred-shim\`,
+ajoute le dossier au PATH utilisateur si besoin et valide les sondes.
+Idempotent.
+
+À la main, sans le script :
+
+```
 go build -o claude.exe claude.go
 mkdir "%LOCALAPPDATA%\TurningTrade\alfred-shim\cwd-vide"
-copy claude.exe       "%USERPROFILE%\bin\claude.exe"          :: dossier déjà dans le PATH
+copy claude.exe       "%USERPROFILE%\bin\claude.exe"          :: dossier dans le PATH
 copy claude-devin.js  "%LOCALAPPDATA%\TurningTrade\alfred-shim\"
 ```
 
