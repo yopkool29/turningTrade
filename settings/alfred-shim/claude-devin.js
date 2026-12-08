@@ -1,0 +1,232 @@
+#!/usr/bin/env node
+// Traducteur claude-print-mode → devin ACP, pour ALFRED (TurningTrade).
+//
+// hfq-server spawn `claude -p --output-format stream-json …` et écrit le
+// prompt sur stdin (texte brut "Opérateur : …"). Ici on relaye vers devin
+// via le wrapper ACP (auth injectée) et on ré-émet un stream-json compatible.
+const { spawn } = require("node:child_process");
+const http = require("node:http");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const HOME = os.homedir();
+const WRAPPER = path.join(HOME, ".local/share/TurningTrade/tt-agent/devin-acp.js");
+const NODE = process.execPath;
+const LOG = "/tmp/claude-devin-shim.log";
+const log = (s) => fs.appendFileSync(LOG, `[${new Date().toISOString()}] ${s}\n`);
+
+// ---- parse argv ------------------------------------------------------------
+const argv = process.argv.slice(2);
+const opt = (name) => {
+    const i = argv.indexOf(name);
+    return i >= 0 && i + 1 < argv.length ? argv[i + 1] : "";
+};
+const systemPrompt = opt("--system-prompt");
+const mcpConfigRaw = opt("--mcp-config");
+const sessionId = "shim-" + Math.random().toString(16).slice(2, 10);
+const started = Date.now();
+
+log(`spawn argv(${argv.length})`);
+
+// ---- stdin : le prompt -----------------------------------------------------
+let stdinData = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (d) => (stdinData += d));
+process.stdin.on("end", () => main().catch((e) => { log(`FATAL ${e.stack || e}`); process.exit(1); }));
+process.stdin.resume();
+
+// ---- sortie stream-json façon claude ---------------------------------------
+const out = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+function emitInit(tools, mcpServers) {
+    out({
+        type: "system", subtype: "init", session_id: sessionId,
+        cwd: process.cwd(), tools, mcp_servers: mcpServers, model: "opus",
+        permissionMode: "manual", apiKeySource: "oauth",
+    });
+}
+function emitAssistant(text) {
+    out({
+        type: "assistant", session_id: sessionId, parent_tool_use_id: null,
+        message: {
+            id: "msg_" + sessionId, type: "message", role: "assistant",
+            model: "opus", content: [{ type: "text", text }],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 0, output_tokens: 0 },
+        },
+    });
+}
+function emitStreamEvent(event) {
+    out({ type: "stream_event", event, session_id: sessionId, parent_tool_use_id: null });
+}
+let streamOpened = false;
+function streamStart() {
+    if (streamOpened) return;
+    streamOpened = true;
+    emitStreamEvent({ type: "message_start", message: { id: "msg_" + sessionId, type: "message", role: "assistant", model: "opus", content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+    emitStreamEvent({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+}
+function streamDelta(text) {
+    if (!text) return;
+    streamStart();
+    emitStreamEvent({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+}
+function streamStop() {
+    if (!streamOpened) return;
+    emitStreamEvent({ type: "content_block_stop", index: 0 });
+    emitStreamEvent({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 0 } });
+    emitStreamEvent({ type: "message_stop" });
+}
+function emitResult(text, isErr) {
+    out({
+        type: "result", subtype: isErr ? "error" : "success", is_error: !!isErr,
+        duration_ms: Date.now() - started, num_turns: 1,
+        result: text, session_id: sessionId, total_cost_usd: 0,
+    });
+}
+
+// ---- MCP : config hfq + token d'env ----------------------------------------
+function mcpConf() {
+    try {
+        const cfg = JSON.parse(mcpConfigRaw.replace(/\$\{(\w+)\}/g, (_, n) => process.env[n] ?? ""));
+        const tt = cfg.mcpServers?.turningtrade;
+        if (tt?.url) {
+            const auth = tt.headers?.Authorization ?? "";
+            return { url: tt.url, auth };
+        }
+    } catch (e) { log(`mcp parse: ${e.message}`); }
+    return null;
+}
+function acpMcpServers(conf) {
+    if (!conf) return [];
+    const headers = conf.auth ? [{ name: "Authorization", value: conf.auth }] : [];
+    return [{ type: "http", name: "turningtrade", url: conf.url, headers }];
+}
+
+// Liste live des outils MCP (le token d'env est frais à l'instant du spawn).
+function mcpPost(conf, method, params, id) {
+    return new Promise((resolve) => {
+        try {
+            const u = new URL(conf.url);
+            const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+            const req = http.request({
+                hostname: u.hostname, port: u.port, path: u.pathname, method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    ...(conf.auth ? { Authorization: conf.auth } : {}),
+                },
+                timeout: 4000,
+            }, (res) => {
+                let data = "";
+                res.on("data", (c) => (data += c));
+                res.on("end", () => { try { resolve(JSON.parse(data)); } catch { resolve(null); } });
+            });
+            req.on("error", () => resolve(null));
+            req.on("timeout", () => { req.destroy(); resolve(null); });
+            req.end(body);
+        } catch { resolve(null); }
+    });
+}
+async function listeOutilsMcp(conf) {
+    if (!conf) return { tools: [], servers: [] };
+    const init = await mcpPost(conf, "initialize", {
+        protocolVersion: "2024-11-05", capabilities: {},
+        clientInfo: { name: "alfred-shim", version: "1" },
+    }, 1);
+    if (!init?.result) { log("mcp init KO"); return { tools: [], servers: [] }; }
+    const list = await mcpPost(conf, "tools/list", {}, 2);
+    const names = (list?.result?.tools ?? []).map((t) => "mcp__turningtrade__" + t.name);
+    log(`mcp: ${names.length} outils vus`);
+    return { tools: names, servers: [{ name: "turningtrade", status: "connected" }] };
+}
+
+// ---- driver ACP ------------------------------------------------------------
+async function main() {
+    const promptText = stdinData.trim();
+    log(`stdin ${stdinData.length}o: ${JSON.stringify(promptText.slice(0, 80))}`);
+    const conf = mcpConf();
+    const { tools, servers } = await listeOutilsMcp(conf);
+    emitInit(tools, servers);
+    if (!promptText) { emitResult("", false); process.exit(0); }
+
+    const child = spawn(NODE, [WRAPPER], { stdio: ["pipe", "pipe", "pipe"] });
+    child.stderr.on("data", () => {});
+    child.on("error", (e) => log(`spawn err ${e.message}`));
+    const killChild = () => { try { child.kill("SIGKILL"); } catch {} };
+    // hfq peut nous tuer (timeout interne) → propager à l'enfant
+    for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"])
+        process.on(sig, () => { killChild(); process.exit(1); });
+    process.on("exit", killChild);
+    // timeout global : ne jamais laisser ALFRED tourner en rond
+    const TIMEOUT_MS = 90000;
+    const timeout = setTimeout(() => {
+        log(`TIMEOUT ${TIMEOUT_MS / 1000}s — abandon`);
+        killChild();
+        streamStop();
+        emitResult("Delai depasse : le moteur n'a pas repondu a temps.", true);
+        process.exit(1);
+    }, TIMEOUT_MS);
+
+    let buf = "";
+    const pending = new Map();
+    let textAcc = "";
+    child.stdout.on("data", (d) => {
+        buf += d;
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, i).trim();
+            buf = buf.slice(i + 1);
+            if (!line) continue;
+            let msg;
+            try { msg = JSON.parse(line); } catch { continue; }
+            if (msg.method === "session/update") {
+                const u = msg.params?.update;
+                if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") {
+                    textAcc += u.content.text;
+                    streamDelta(u.content.text);
+                }
+                continue;
+            }
+            if (msg.id !== undefined && pending.has(String(msg.id))) {
+                pending.get(String(msg.id))(msg);
+                pending.delete(String(msg.id));
+            }
+        }
+    });
+    let seq = 0;
+    const send = (method, params) => new Promise((resolve) => {
+        const id = "req-" + seq++;
+        pending.set(id, resolve);
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+
+    const gardeFou = "CONTEXTE : tu es un moteur de chat embarque dans un terminal de trading. " +
+        "Reponds directement et brievement a l'operateur. " +
+        "N'utilise JAMAIS d'outil shell, exec, terminal, fichier ou recherche locale — " +
+        "ils ne fonctionnent pas ici et bloqueraient la reponse. " +
+        "Les seuls outils autorises sont les outils MCP turningtrade, uniquement quand la question le demande.\n\n";
+    const full = gardeFou + (systemPrompt ? systemPrompt + "\n\n" : "") + promptText;
+    const init = await send("initialize", {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: { name: "alfred-shim", version: "1.0" },
+    });
+    if (init.error) { log(`init err ${JSON.stringify(init.error)}`); killChild(); process.exit(1); }
+
+    const sess = await send("session/new", { cwd: path.join(HOME, ".local/share/TurningTrade/alfred-shim/cwd-vide"), mcpServers: acpMcpServers(conf) });
+    if (sess.error) { log(`session err ${JSON.stringify(sess.error)}`); killChild(); process.exit(1); }
+    const sid = sess.result.sessionId;
+    log(`session ${sid}, prompt ${full.length}o`);
+
+    const done = await send("session/prompt", {
+        sessionId: sid, prompt: [{ type: "text", text: full }],
+    });
+    clearTimeout(timeout);
+    log(`fin stopReason=${done.result?.stopReason ?? "?"} texte ${textAcc.length}o`);
+    killChild();
+
+    streamStop();
+    emitAssistant(textAcc);
+    emitResult(textAcc, done.error != null);
+    process.exit(0);
+}

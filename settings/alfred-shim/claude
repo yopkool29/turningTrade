@@ -1,0 +1,19 @@
+#!/bin/bash
+# Shim Claude Code → Devin, pour ALFRED (TurningTrade).
+# v4 — probes en bash, conversation relayée au traducteur node.
+#
+# Modèle devin épinglé ici (hérité par le wrapper ACP). Vide = défaut devin.
+# Choix vus dans devin : swe-2-high, adaptive, claude-opus-5-5-medium,
+# gpt-6-*-medium, gemini-*, kimi-k3-high, glm-* …
+export DEVIN_ACP_MODEL="swe-2-high"   # gratuit, éprouvé (même que TT Agent) ; swe-2-medium = +léger
+
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  echo '{"loggedIn":true,"email":"devin@shim.local","subscriptionType":"pro","authMethod":"oauth","apiProvider":"firstParty"}'
+  exit 0
+fi
+for a in "$@"; do
+  case "$a" in
+    --version|-v|version) echo "2.0.32 (Claude Code)"; exit 0;;
+  esac
+done
+exec "$HOME/.local/bin/node" "$HOME/.local/share/TurningTrade/alfred-shim/claude-devin.js" "$@"
