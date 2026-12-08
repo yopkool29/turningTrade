@@ -77,6 +77,11 @@ copy claude-devin.js  "%LOCALAPPDATA%\TurningTrade\alfred-shim\"
 sous Linux. `node` est celui embarqué par TT Agent
 (`payload\tt-agent\node\node.exe`) — rien à installer.
 
+En dev, après modif du repo : `powershell -ExecutionPolicy Bypass -File
+settings\alfred-shim\sync-local.ps1` recopie `claude-devin.js` (et
+`claude.exe` si présent) vers l'install — actif au message suivant, le
+fichier est relu à chaque spawn par hfq.
+
 Testé : les sondes répondent, et `echo "…" | claude.exe -p --output-format
 stream-json …` produit une réponse devin complète (~5 s). Validé end-to-end
 dans le Terminal : hfq détecte « Claude Code » (installé + connecté), ALFRED
