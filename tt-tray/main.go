@@ -164,6 +164,50 @@ func sweepAll() {
 	}
 }
 
+// orphelins : processus cibles sans parent légitime vivant. Couvre tous les
+// rattachements possibles : init (ppid 1), subreaper systemd --user (vivant
+// mais pas TT), ppid absent du snapshot (Windows ne rattache pas). Un feed
+// n'a de raison d'être que sous hfq-server/hfq-desktop — tout autre parent
+// (shell, init, systemd) trahit un résidu. L'arbre étant rompu, un killTree
+// sur le serveur ne les atteindra jamais.
+func orphelins(procs []procInfo, cible, parentLegitime func(procInfo) bool) []procInfo {
+	vivants := map[int]procInfo{}
+	for _, p := range procs {
+		vivants[p.pid] = p
+	}
+	var out []procInfo
+	for _, p := range procs {
+		if !cible(p) {
+			continue
+		}
+		parent, ok := vivants[p.ppid]
+		if p.ppid > 1 && ok && parentLegitime(parent) {
+			continue // fils légitime d'un processus TT vivant
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// reapFeedsOrphelins : les feeds natifs (liq-live, binance-live…) ne meurent
+// pas avec hfq-server — fuite amont qu'on ne peut pas patcher. Serveur arrêté,
+// un feed orphelin ne sert plus à rien (il streame pour personne) : récolte.
+func reapFeedsOrphelins() {
+	if portOpen(8765) {
+		return // hfq-server ou hfq-desktop vit — les feeds ont une raison d'être
+	}
+	parentLegitime := func(p procInfo) bool {
+		return p.pid == os.Getpid() || plat.isTTProc(p) // tray ou serveur vivant
+	}
+	for _, p := range orphelins(plat.procs(), plat.isFeedProc, parentLegitime) {
+		if p.pid == os.Getpid() {
+			continue
+		}
+		log.Printf("feed orphelin sans serveur : %s pid=%d → kill", p.name, p.pid)
+		plat.killTree(p.pid)
+	}
+}
+
 func (s *service) running() bool {
 	if s.cmd != nil && s.cmd.ProcessState == nil {
 		return true
@@ -244,6 +288,9 @@ func (s *service) stop() {
 		}
 	}
 	killPorts(s.port) // le port doit être réellement libéré
+	if s.name == "hfq-server" {
+		reapFeedsOrphelins() // les feeds ne meurent pas avec leur serveur
+	}
 }
 
 func services() []*service {
@@ -263,10 +310,10 @@ func services() []*service {
 		},
 		{
 			name: "rithmic-live", port: 8792, managed: false,
-			bin:   filepath.Join(p, "native", "target", "release", plat.exeName("rithmic-live")),
-			args:  []string{"--env", filepath.Join(dataDir, "native", "rithmic", "config", "rithmic.env")},
-			dir:   p,
-			env:   []string{"HFQ_DATA_DIR=" + dataDir},
+			bin:  filepath.Join(p, "native", "target", "release", plat.exeName("rithmic-live")),
+			args: []string{"--env", filepath.Join(dataDir, "native", "rithmic", "config", "rithmic.env")},
+			dir:  p,
+			env:  []string{"HFQ_DATA_DIR=" + dataDir},
 		},
 		{
 			name: "tt-agent", port: 9199, managed: true,
@@ -497,8 +544,20 @@ func onReady(svcs []*service) {
 
 	go func() {
 		n := 0
+		var hfqDownSince time.Time
 		for range time.Tick(2 * time.Second) {
 			n++
+			// filet de sécurité : hfq-server mort sans passer par stop() (crash,
+			// kill externe) — les feeds orphelins streament pour personne.
+			// Grâce de 60 s : au démarrage le port met quelques secondes à ouvrir.
+			if portOpen(8765) {
+				hfqDownSince = time.Time{}
+			} else if hfqDownSince.IsZero() {
+				hfqDownSince = time.Now()
+			}
+			if n%15 == 0 && !hfqDownSince.IsZero() && time.Since(hfqDownSince) > 60*time.Second {
+				reapFeedsOrphelins()
+			}
 			if n%30 == 0 && plat.updateCheckEnabled() { // chaque minute : libellé Màj (local, sans réseau)
 				refreshUpdateLabel(mUpdate)
 			}

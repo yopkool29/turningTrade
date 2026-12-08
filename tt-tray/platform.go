@@ -20,6 +20,7 @@ type platform interface {
 	pidOnPort(port int) int            // PID écoutant sur un port TCP, 0 si aucun
 	killTree(pid int)                  // tue le processus et sa descendance
 	isTTProc(p procInfo) bool          // processus appartenant à TurningTrade
+	isFeedProc(p procInfo) bool        // ingesteur natif du payload (liq-live, binance-live…)
 	resumeIfSuspended(pid int)         // réveille un fils gelé (Linux : état T → SIGCONT ; Windows : no-op)
 	sysProcAttr() *syscall.SysProcAttr // isolation du processus lancé
 
@@ -27,18 +28,18 @@ type platform interface {
 	singleInstance()
 
 	// --- bureau ---
-	openURL(u string)           // URL dans le navigateur
-	openLocal(path string)      // fichier/dossier dans l'explorateur de fichiers
-	notify(title, msg string)   // notification utilisateur
-	installedVersion() string   // version du paquet/app installé, "" si inconnue
-	latestPublished() string    // dernière version publiée sur le site
-	updateCheckEnabled() bool   // check de Màj disponible sur cette plateforme
+	openURL(u string)         // URL dans le navigateur
+	openLocal(path string)    // fichier/dossier dans l'explorateur de fichiers
+	notify(title, msg string) // notification utilisateur
+	installedVersion() string // version du paquet/app installé, "" si inconnue
+	latestPublished() string  // dernière version publiée sur le site
+	updateCheckEnabled() bool // check de Màj disponible sur cette plateforme
 
 	// --- config ---
-	payloadDir() string      // binaires du Terminal (hfq-server, tt-agent…)
-	dataDir() string         // données utilisateur (_hist_live, tt-agent…)
+	payloadDir() string         // binaires du Terminal (hfq-server, tt-agent…)
+	dataDir() string            // données utilisateur (_hist_live, tt-agent…)
 	exeName(base string) string // nom du binaire (Windows : +".exe")
-	sslCertEnv() []string    // variables SSL_CERT_* (Linux seulement)
+	sslCertEnv() []string       // variables SSL_CERT_* (Linux seulement)
 }
 
 // plat : implémentation de l'OS courant — déclarée et initialisée dans le

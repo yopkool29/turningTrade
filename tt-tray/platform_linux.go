@@ -88,7 +88,23 @@ var ttProcNames = map[string]bool{
 	"tt-agent":     true,
 }
 
-func (linuxPlatform) isTTProc(p procInfo) bool { return ttProcNames[p.name] }
+func (linuxPlatform) isTTProc(p procInfo) bool {
+	if ttProcNames[p.name] {
+		return true
+	}
+	// Feeds natifs (liq-live, binance-live…) et tout binaire du payload :
+	// comm est tronqué à 15 caractères (« binance-spot-li »). Préfixe strict
+	// sur argv[0] : un processus qui ne fait que mentionner le chemin dans
+	// ses arguments (éditeur, grep) n'est pas une cible.
+	return strings.HasPrefix(p.path, payloadDir+"/")
+}
+
+// isFeedProc : ingesteur natif du payload (liq-live, binance-live, hyper-live,
+// rithmic-live…) — ceux que hfq-server laisse orphelins en mourant. Préfixe
+// strict : la récolte automatique exige une confiance maximale.
+func (linuxPlatform) isFeedProc(p procInfo) bool {
+	return strings.HasPrefix(p.path, payloadDir+"/native/target/release/")
+}
 
 // pidOnPort retrouve le PID qui écoute sur un port TCP (via /proc, sans dépendance).
 func (linuxPlatform) pidOnPort(port int) int {

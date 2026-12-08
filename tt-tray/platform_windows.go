@@ -91,7 +91,25 @@ func (windowsPlatform) isTTProc(p procInfo) bool {
 			return true
 		}
 	}
+	// feeds natifs (liq-live, binance-live…) : suffixe -live confirmé par
+	// le chemin d'image — un faux positif hors TurningTrade est exclu
+	if strings.HasSuffix(name, "-live") {
+		if path := procImagePath(p.pid); strings.Contains(strings.ToLower(path), "turningtrade") {
+			return true
+		}
+	}
 	return false
+}
+
+// isFeedProc : ingesteur natif du payload (liq-live, binance-live, hyper-live,
+// rithmic-live…) — ceux que hfq-server laisse orphelins en mourant.
+func (windowsPlatform) isFeedProc(p procInfo) bool {
+	name := strings.ToLower(strings.TrimSuffix(p.name, ".exe"))
+	if !strings.HasSuffix(name, "-live") {
+		return false
+	}
+	path := strings.ToLower(procImagePath(p.pid))
+	return strings.Contains(path, `native\target\release`)
 }
 
 // procImagePath : chemin complet de l'exécutable d'un processus.
@@ -254,4 +272,3 @@ func uninstallVersion(root registry.Key, view uint32) string {
 
 // latestPublished : manifests Tauri seulement — pas de .deb côté Windows.
 func (windowsPlatform) latestPublished() string { return latestManifestPublished() }
-
