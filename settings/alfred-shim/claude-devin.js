@@ -42,7 +42,14 @@ process.stdin.on("end", () => main().catch((e) => { log(`FATAL ${e.stack || e}`)
 process.stdin.resume();
 
 // ---- sortie stream-json façon claude ---------------------------------------
-const out = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+// Enveloppe complète comme le vrai CLI (uuid/timestamp/cwd sur chaque event).
+const uuid = () => "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = Math.random() * 16 | 0;
+    return (c === "x" ? r : (r & 0x3 | 0x8)).toString(16);
+});
+const out = (obj) => process.stdout.write(JSON.stringify({
+    uuid: uuid(), timestamp: new Date().toISOString(), cwd: process.cwd(), ...obj,
+}) + "\n");
 function emitInit(tools, mcpServers) {
     out({
         type: "system", subtype: "init", session_id: sessionId,
@@ -54,11 +61,16 @@ let msgSeq = 0;
 function emitAssistantBlocks(content, reason) {
     out({
         type: "assistant", session_id: sessionId, parent_tool_use_id: null,
+        requestId: "req_" + sessionId + "_" + msgSeq, userType: "external", isApiErrorMessage: false,
         message: {
             id: "msg_" + sessionId + "_" + msgSeq, type: "message", role: "assistant",
             model: "opus", content,
-            stop_reason: reason,
-            usage: { input_tokens: 0, output_tokens: 0 },
+            stop_reason: reason, stop_sequence: null,
+            usage: {
+                input_tokens: 0, output_tokens: 0,
+                cache_creation_input_tokens: 0, cache_read_input_tokens: 0,
+                service_tier: "standard",
+            },
         },
     });
 }
@@ -125,7 +137,7 @@ function toolResult(id, output, isErr) {
     if (typeof c !== "string") { try { c = JSON.stringify(c); } catch { c = String(c); } }
     if (c && c.length > 4000) c = c.slice(0, 4000) + "…";
     out({
-        type: "user", session_id: sessionId, parent_tool_use_id: null,
+        type: "user", session_id: sessionId, parent_tool_use_id: null, tool_use_result: c || "",
         message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: c || "", is_error: !!isErr }] },
     });
 }
@@ -153,8 +165,10 @@ function streamStop() {
 function emitResult(text, isErr) {
     out({
         type: "result", subtype: isErr ? "error" : "success", is_error: !!isErr,
-        duration_ms: Date.now() - started, num_turns: 1,
+        duration_ms: Date.now() - started, duration_api_ms: Date.now() - started, num_turns: 1,
         result: text, session_id: sessionId, total_cost_usd: 0,
+        stop_reason: "end_turn", permission_denials: [],
+        usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
     });
 }
 
